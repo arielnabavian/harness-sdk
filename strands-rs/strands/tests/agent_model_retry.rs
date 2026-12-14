@@ -254,3 +254,52 @@ async fn an_instance_freed_by_its_dropped_agent_attaches_to_another() {
     let mut agent2 = agent(MockModel::from_turns(["ok"]), Some(vec![RetryStrategy::from(shared)]));
     agent2.invoke("hi").await.unwrap();
 }
+
+#[cfg(feature = "bedrock")]
+mod bedrock {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_config::{BehaviorVersion, Region, SdkConfig};
+    use aws_credential_types::credential_fn::provide_credentials_fn;
+    use aws_credential_types::provider::SharedCredentialsProvider;
+    use aws_credential_types::provider::error::CredentialsError;
+    use strands::{Agent, BedrockModel};
+
+    fn closed_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_a_credentials_failure_with_the_default_strategy() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&lookups);
+        let credentials = provide_credentials_fn(move || {
+            let cause = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                "the profile `does-not-exist` is not in the config file"
+            } else {
+                "profile file credentials provider initialization error already taken"
+            };
+            async move { Err(CredentialsError::not_loaded(cause)) }
+        });
+        let model = BedrockModel::builder()
+            .endpoint_url(closed_endpoint())
+            .sdk_config(
+                SdkConfig::builder()
+                    .behavior_version(BehaviorVersion::latest())
+                    .region(Region::from_static("us-east-1"))
+                    .build(),
+            )
+            .credentials_provider(SharedCredentialsProvider::new(credentials))
+            .build();
+        let mut agent = Agent::builder().model(model).printer(false).build().unwrap();
+
+        let error = agent.invoke("Say hi").await.unwrap_err();
+
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(error.name(), "ModelError");
+        assert!(error.to_string().contains("does-not-exist"), "{error}");
+    }
+}

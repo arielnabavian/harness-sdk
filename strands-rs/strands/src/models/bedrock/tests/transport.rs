@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_credential_types::Credentials;
+use aws_credential_types::credential_fn::provide_credentials_fn;
 use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_bedrockruntime::config::Region;
 use aws_smithy_types::retry::RetryConfig;
 use serde_json::json;
@@ -261,6 +263,29 @@ async fn maps_a_connection_failure_to_a_network_error() {
     };
     assert_eq!(error.kind, crate::models::bedrock::transport::BedrockErrorKind::Network);
     assert_eq!(crate::Error::from(error).name(), "ModelNetworkError");
+}
+
+#[tokio::test]
+async fn does_not_misclassify_a_credentials_failure_as_a_network_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let failing_credentials = provide_credentials_fn(|| async {
+        Err(CredentialsError::not_loaded(
+            "the profile `does-not-exist` is not in the config file",
+        ))
+    });
+    let transport = SdkTransport::new(ClientOptions {
+        endpoint_url: Some(endpoint),
+        credentials_provider: Some(SharedCredentialsProvider::new(failing_credentials)),
+        ..options(Some(shared_config(Some("us-east-1"))))
+    });
+    let Err(error) = transport.converse(formatted_request()).await else {
+        panic!("expected an error");
+    };
+    assert_eq!(error.kind, crate::models::bedrock::transport::BedrockErrorKind::Other);
+    assert!(error.message.contains("does-not-exist"), "{}", error.message);
+    assert_eq!(crate::Error::from(error).name(), "ModelError");
 }
 
 fn crc32(data: &[u8]) -> u32 {

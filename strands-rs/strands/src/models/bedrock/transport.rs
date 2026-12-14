@@ -17,6 +17,7 @@ use aws_sdk_bedrockruntime::Client;
 use aws_sdk_bedrockruntime::config::{AppName, Region, StalledStreamProtectionConfig, Token};
 use aws_sdk_bedrockruntime::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime_api::client::auth::http::HTTP_BEARER_AUTH_SCHEME_ID;
+use aws_smithy_runtime_api::client::result::DispatchFailure;
 use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::timeout::TimeoutConfig;
 use tokio::sync::OnceCell;
@@ -109,9 +110,8 @@ impl BedrockError {
                     service_error.message().unwrap_or(&message),
                 )
             }
-            SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_) => {
-                Self::network(message)
-            }
+            SdkError::TimeoutError(_) | SdkError::ResponseError(_) => Self::network(message),
+            SdkError::DispatchFailure(failure) if is_transient(failure) => Self::network(message),
             _ => Self {
                 name: "Error".to_owned(),
                 message,
@@ -121,6 +121,10 @@ impl BedrockError {
         };
         classified.with_source(error)
     }
+}
+
+pub(crate) fn is_transient(failure: &DispatchFailure) -> bool {
+    failure.is_io() || failure.is_timeout() || failure.as_other().is_some()
 }
 
 impl From<BedrockError> for Error {

@@ -17,7 +17,7 @@ use tokio::sync::OnceCell;
 use super::client::{AnthropicClient, ClientRequest, EventStream};
 use super::{AnthropicClientConfig, AnthropicModel, AnthropicModelOptions, client_betas, prepare_config};
 use crate::error::{Error, Result};
-use crate::models::bedrock::transport::{ClientOptions, build_client};
+use crate::models::bedrock::transport::{ClientOptions, build_client, is_transient};
 use crate::models::bedrock::{DEFAULT_REQUEST_TIMEOUT, SdkConfig, SharedCredentialsProvider};
 use crate::models::http::{ErrorPayload, HttpError, read_env};
 use crate::types::JsonValue;
@@ -286,7 +286,8 @@ where
             HttpError::status(status, Some(body), "", ErrorPayload::Body)
         }
         SdkError::TimeoutError(_) => HttpError::timeout(),
-        SdkError::ConstructionFailure(_) => {
+        SdkError::DispatchFailure(failure) if is_transient(failure) => HttpError::connection(error),
+        SdkError::ConstructionFailure(_) | SdkError::DispatchFailure(_) => {
             HttpError::request(DisplayErrorContext(&error).to_string(), Some(error.into()))
         }
         _ => HttpError::connection(error),
@@ -324,10 +325,18 @@ fn exception_type(error: &ResponseStreamError) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use aws_config::BehaviorVersion;
+    use aws_credential_types::credential_fn::provide_credentials_fn;
+    use aws_credential_types::provider::ProvideCredentials;
+    use aws_credential_types::provider::error::CredentialsError;
+    use aws_sdk_bedrockruntime::config::Region;
     use aws_sdk_bedrockruntime::types::error::{ModelStreamErrorException, ThrottlingException};
+    use aws_smithy_types::retry::RetryConfig;
     use serde_json::json;
 
     use super::*;
+    use crate::models::anthropic::tests::{collect, hi};
+    use crate::models::bedrock::Credentials;
 
     fn body(bytes: &[u8]) -> JsonValue {
         serde_json::from_slice(bytes).unwrap()
@@ -418,6 +427,50 @@ mod tests {
             &env,
         )
         .unwrap();
+    }
+
+    fn unreachable_model(credentials: impl ProvideCredentials + 'static) -> AnthropicModel {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let sdk_config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::from_static("us-east-1"))
+            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .build();
+        let config = AnthropicBedrockConfig::builder()
+            .endpoint_url(endpoint)
+            .credentials_provider(SharedCredentialsProvider::new(credentials))
+            .sdk_config(sdk_config)
+            .build();
+        let env = |_: &str| None;
+        AnthropicModel::bedrock_with_env(AnthropicModel::builder().model_id("m").build_options(), config, &env).unwrap()
+    }
+
+    #[tokio::test]
+    async fn maps_a_connection_failure_to_a_network_error() {
+        let credentials = Credentials::new("test-access-key", "test-secret-key", None, None, "strands-test");
+
+        let error = collect(&unreachable_model(credentials), hi()).await.unwrap_err();
+
+        assert!(matches!(error, Error::ModelNetwork(_)), "{error:?}");
+        assert_eq!(error.to_string(), "Connection error.");
+    }
+
+    #[tokio::test]
+    async fn does_not_misclassify_a_credentials_failure_as_a_network_error() {
+        let failing_credentials = provide_credentials_fn(|| async {
+            Err(CredentialsError::not_loaded(
+                "the profile `does-not-exist` is not in the config file",
+            ))
+        });
+
+        let error = collect(&unreachable_model(failing_credentials), hi())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Model(_)), "{error:?}");
+        assert!(error.to_string().contains("does-not-exist"), "{error}");
     }
 
     #[test]
